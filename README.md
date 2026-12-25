@@ -1,7 +1,15 @@
-# WB 월남바둑 — 19×19 알떼기 보드게임 (PC·모바일 리뉴얼)
+# WB 월남바둑 — 19×19 알떼기 보드게임 (PC·모바일 리뉴얼 · 온라인 1:1)
 
-기획서 기반 WB(월남바둑) 웹게임을 **PC(데스크톱) + 모바일 반응형**으로 리뉴얼한 로컬 실행용 소스입니다.
-외부 서버에 배포하지 않고, 내 PC/브라우저에서만 실행합니다.
+기획서 기반 WB(월남바둑) 웹게임을 **PC(데스크톱) + 모바일 반응형**으로 리뉴얼한 소스입니다.
+
+## 🌐 라이브 주소 (영구 무료 · GitHub Pages)
+
+**https://kdg0135-droid.github.io/wb-wolnam-online/**
+
+- `gh-pages` 브랜치에 빌드 결과물(`dist/`)이 올라가 있고, GitHub Pages가 이 브랜치 루트를 배포합니다.
+- 항상 HTTPS · 만료 없음 · 비용 0원.
+- 소스(`main` 브랜치)를 고친 뒤에는 `base: '/wb-wolnam-online/'` 설정으로 `npm run build` → `dist/` 내용을 `gh-pages` 브랜치에 올리면 반영됩니다.
+- 온라인 1:1 방의 실시간 연결은 Supabase Realtime Broadcast(공개 publishable 키, DB 테이블 0개)를 사용합니다.
 
 ## 로컬 실행
 
