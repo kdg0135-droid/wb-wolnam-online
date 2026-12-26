@@ -19,6 +19,8 @@ interface ControlPadProps {
   /** 5초 이하 등 촉박한 상태 (빨간색 점멸) */
   timerUrgent?: boolean;
   higherBidWindowRemaining: number | null;
+  /** ✋ AI 공격자 알떼기 전 사람 [고(GO)] 확인 대기 상태 (카운트다운 정지) */
+  aiGoWaitPending?: boolean;
   currentBidScore: number | null;
   inputScore: string;
   onNumberClick: (num: string) => void;
@@ -51,6 +53,7 @@ export const ControlPad: React.FC<ControlPadProps> = ({
   timerLabel,
   timerUrgent = false,
   higherBidWindowRemaining,
+  aiGoWaitPending = false,
   currentBidScore,
   inputScore,
   onNumberClick,
@@ -222,9 +225,15 @@ export const ControlPad: React.FC<ControlPadProps> = ({
               )}
               {isPlayPhase && !isCurrentAttacker && !player.skipNextRound &&
                 (timerActive && phase === 'BIDDING' && higherBidWindowRemaining !== null ? (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/50 font-bold tracking-tight animate-pulse">
-                    ⏳ 고(GO) / 스톱(STOP) 결정 중
-                  </span>
+                  aiGoWaitPending ? (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/25 text-emerald-200 border border-emerald-400/60 font-black tracking-tight animate-pulse">
+                      ✋ 고(GO) 눌러 AI 알떼기 시작
+                    </span>
+                  ) : (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/50 font-bold tracking-tight animate-pulse">
+                      ⏳ 고(GO) / 스톱(STOP) 결정 중
+                    </span>
+                  )
                 ) : (
                   <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-neutral-800/80 text-neutral-400 border border-neutral-700/60 font-medium tracking-tight">
                     🔒 공격권 제한 (대기)
@@ -444,26 +453,36 @@ export const ControlPad: React.FC<ControlPadProps> = ({
       {/* 6. Action Buttons: GO & STOP Decision or General STOP & Enter */}
       <div className="flex flex-col gap-1.5 w-full shrink-0">
         {higherBidWindowRemaining !== null && canCallGo && onCallGo ? (
-          <div className="flex flex-col gap-1.5 p-1.5 rounded-xl bg-neutral-900/90 border border-amber-500/40 shadow-inner">
+          <div className={`flex flex-col gap-1.5 p-1.5 rounded-xl bg-neutral-900/90 border shadow-inner ${aiGoWaitPending ? 'border-emerald-400 ring-2 ring-emerald-400/60' : 'border-amber-500/40'}`}>
             <div className="flex items-center justify-between text-[11px] px-1 font-bold text-amber-300">
               <span>
-                {player.skipNextRound || (player.penaltySecondsRemaining && player.penaltySecondsRemaining > 0)
+                {aiGoWaitPending
+                  ? '✋ AI 알떼기 대기'
+                  : player.skipNextRound || (player.penaltySecondsRemaining && player.penaltySecondsRemaining > 0)
                   ? '고 승인 (벌칙 중: 스톱 불가)'
                   : '후공자 고/스톱 선택'}
               </span>
-              <span className="text-red-400 font-mono animate-pulse">⏳ {higherBidWindowRemaining}초</span>
+              {aiGoWaitPending ? (
+                <span className="text-emerald-300 font-mono animate-pulse">⏸ 대기</span>
+              ) : (
+                <span className="text-red-400 font-mono animate-pulse">⏳ {higherBidWindowRemaining}초</span>
+              )}
             </div>
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
+                data-testid="go-button"
+                data-ai-go-wait={aiGoWaitPending ? '1' : '0'}
                 onClick={() => {
                   sound.playClearChime();
                   onCallGo();
                 }}
-                className={`${actionMinH} rounded-lg font-black text-xs sm:text-sm bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white border border-emerald-400 shadow-md shadow-emerald-600/30 flex items-center justify-center gap-1 transition-colors cursor-pointer`}
+                className={`${actionMinH} rounded-lg font-black text-xs sm:text-sm bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white border border-emerald-400 shadow-md shadow-emerald-600/30 flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                  aiGoWaitPending ? 'animate-pulse ring-2 ring-emerald-300 shadow-[0_0_18px_rgba(52,211,153,0.65)]' : ''
+                }`}
                 title="선공자의 제시 점수를 승인하고 게임을 진행합니다"
               >
-                <span>🟢 고 (GO)</span>
+                <span>{aiGoWaitPending ? '🟢 고 (GO) 시작' : '🟢 고 (GO)'}</span>
               </button>
               {canCallStop && onCallStop ? (
                 <button

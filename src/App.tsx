@@ -85,6 +85,7 @@ import {
   computeAiBid,
   evaluateAiStopDecision,
   getOverallBoardMaxScore,
+  findPathForScore,
 } from './engine/aiEngine';
 
 const LOCAL_STORAGE_KEY = 'wb_vietnam_baduk_save_v1';
@@ -194,6 +195,11 @@ export default function App() {
   const [aiDifficulty, setAiDifficulty] = useState<AiDifficulty>('master');
   const [isAiThinking, setIsAiThinking] = useState<boolean>(false);
   const [aiPlannedPath, setAiPlannedPath] = useState<BoardCoord[]>([]);
+  // ✋ AI 공격자 알떼기 전 사람 [고(GO)] 확인 대기 (결정 시간이 만료되어도 자동으로 알떼기를 시작하지 않음)
+  const [aiGoWaitPending, setAiGoWaitPending] = useState<boolean>(false);
+  // 🤖 사람 공격자 자동 알떼기 (결정 시간 만료·AI 후공 승인 시 목표 점수 경로로 750ms마다 자동으로 돌을 떼어냄)
+  const [humanAutoRemoval, setHumanAutoRemoval] = useState<boolean>(false);
+  const [humanAutoPath, setHumanAutoPath] = useState<BoardCoord[]>([]);
   const [round, setRound] = useState<number>(1);
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
@@ -290,6 +296,12 @@ export default function App() {
   currentPathRef.current = currentPath;
   const targetColorRef = useRef(targetColor);
   targetColorRef.current = targetColor;
+  const gridRef = useRef(grid);
+  gridRef.current = grid;
+  const aiGoWaitPendingRef = useRef(false);
+  aiGoWaitPendingRef.current = aiGoWaitPending;
+  const humanAutoRemovalRef = useRef(false);
+  humanAutoRemovalRef.current = humanAutoRemoval;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const bidTimeRemainingRef = useRef(bidTimeRemaining);
@@ -366,6 +378,55 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string>(
     '함정 제작 단계: 돌을 탭(또는 드래그)해서 위치를 바꾸고, [게임 시작]을 누른 뒤 정중앙 천원 흑돌을 떼면 대국이 시작됩니다.'
   );
+
+  // 🤖 사람 공격자 자동 알떼기 무장: 목표 점수(currentBidScore)로 이어 뗄 수 있는 경로를 찾아 750ms 간격 자동 알떼기를 준비한다.
+  //  - 호출 시점: ① 결정 시간 만료 자동 [고(GO)] ② AI 후공의 [고(GO)] 승인(자동 승인 포함)
+  //  - 사람이 직접 돌을 클릭하면 handleStoneClick에서 즉시 해제되고 수동 진행으로 전환된다.
+  //  - 온라인 1:1에서는 방장(호스트)만 실행한다 (게스트·관전자는 스냅샷만 미러링).
+  //  - 경로가 없으면 자동 알떼기하지 않고 안내 메시지만 띄워 수동 조작으로 넘긴다.
+  const planAndArmHumanAutoRemoval = (
+    prefix: string,
+    boardOverride?: BoardCell[][]
+  ): 'armed' | 'no-path' | 'skipped' => {
+    const attacker = playersRef.current.find((p) => p.id === currentAttackerIdRef.current);
+    if (!attacker || attacker.isComputer) return 'skipped';
+    if (onlineActive && !onlineIsHost) return 'skipped';
+    const score = currentBidScoreRef.current;
+    if (score === null || score <= 0) return 'skipped';
+    const board = boardOverride ?? gridRef.current;
+    const preferred: StoneColor = targetColorRef.current;
+    let plannedColor: StoneColor = preferred;
+    let path = findPathForScore(board, preferred, score, 180);
+    if (!path || path.length === 0) {
+      const alt: StoneColor = preferred === 'black' ? 'white' : 'black';
+      const altPath = findPathForScore(board, alt, score, 180);
+      if (altPath && altPath.length > 0) {
+        path = altPath;
+        plannedColor = alt;
+      }
+    }
+    if (!path || path.length === 0) {
+      humanAutoRemovalRef.current = false;
+      setHumanAutoRemoval(false);
+      setHumanAutoPath([]);
+      setStatusMessage(
+        `${prefix} 목표 ${score}점으로 이어 뗄 수 있는 경로가 없습니다. 자동 알떼기를 멈추고 수동 조작으로 전환합니다 — 바둑판에서 직접 돌을 선택해 주세요.`
+      );
+      return 'no-path';
+    }
+    if (plannedColor !== preferred) {
+      setTargetColor(plannedColor);
+    }
+    humanAutoRemovalRef.current = true;
+    setHumanAutoPath(path);
+    setHumanAutoRemoval(true);
+    setStatusMessage(
+      `${prefix} 목표 ${score}점 경로로 돌을 자동으로 떼어냅니다. (${plannedColor === 'black' ? '흑돌 1점' : '백돌 2점'} × ${path.length}개${
+        plannedColor !== preferred ? ' · 목표 돌 자동 전환' : ''
+      } · 직접 눌러도 됩니다)`
+    );
+    return 'armed';
+  };
 
   // Round result overlay & auto-advance countdown
   const [roundResult, setRoundResult] = useState<RoundResultInfo | null>(null);
@@ -944,9 +1005,11 @@ export default function App() {
         setPerStoneTimeRemaining(settings.bidTimeLimit);
         setBidTimeRemaining(settings.bidTimeLimit);
         const attacker = players.find((p) => p.id === currentAttackerId);
-        setStatusMessage(
-          `[🟢 AI 고(GO) 자동 승인] 인공지능(${defender.name})은 '한 번 쉬기' 벌칙 상태이므로 스톱 불가, ${attacker?.name || '상대방'}의 [${currentBidScore}점] 알떼기 진행을 승인합니다!`
-        );
+        if (planAndArmHumanAutoRemoval('[🟢 AI 고(GO) 자동 승인 · 🤖 자동 알떼기]') === 'skipped') {
+          setStatusMessage(
+            `[🟢 AI 고(GO) 자동 승인] 인공지능(${defender.name})은 '한 번 쉬기' 벌칙 상태이므로 스톱 불가, ${attacker?.name || '상대방'}의 [${currentBidScore}점] 알떼기 진행을 승인합니다!`
+          );
+        }
       }, 800);
       return () => clearTimeout(autoGoTimer);
     }
@@ -990,9 +1053,12 @@ export default function App() {
           ...prev,
           [defender.id]: String(finalScore),
         }));
-        // 🚨 AI 스톱 선언 시에도 재스톱 불가이므로 대기 카운트다운 없이 즉시 알떼기 단계 진입!
-        setHigherBidWindowRemaining(null);
-        setPhase('REMOVING');
+        // ✋ 사용자 요청: AI가 스톱으로 공격권을 잡아도 바로 알떼기하지 않고,
+        //    사람이 '고'라고 말하거나 [고(GO)] 버튼을 누를 때까지 대기한다. (재스톱 불가는 그대로 유지)
+        setHigherBidWindowRemaining(1); // 결정 카운트다운 정지(1) — [고(GO)] 버튼·음성 '고' 활성 상태 유지
+        aiGoWaitPendingRef.current = true;
+        setAiGoWaitPending(true);
+        setPhase('BIDDING');
         setPerStoneTimeRemaining(settings.bidTimeLimit);
         setBidTimeRemaining(settings.bidTimeLimit);
         setCurrentPath([]);
@@ -1007,7 +1073,7 @@ export default function App() {
         });
 
         setStatusMessage(
-          `[✋ AI 스톱 역공: ${finalScore}점!] 인공지능이 더 높은 [${finalScore}점(+${scoreDiff}점)]으로 스톱을 걸었습니다! AI가 알떼기를 시작합니다!`
+          `[✋ AI 스톱 역공: ${finalScore}점!] 인공지능이 더 높은 [${finalScore}점(+${scoreDiff}점)]으로 스톱을 걸었습니다! '고'라고 말씀하시거나 [고(GO)] 버튼을 누르면 AI가 알떼기를 시작합니다!`
         );
       } else {
         // AI decides GO!
@@ -1018,9 +1084,11 @@ export default function App() {
         setBidTimeRemaining(settings.bidTimeLimit);
 
         const attacker = players.find((p) => p.id === currentAttackerId);
-        setStatusMessage(
-          `[🟢 AI: 고(GO) 승인] AI: "선공자(${attacker?.name || '선공자'})가 최적 점수(${currentBidScore}점)를 제시했습니다! 스톱 불가, [고(GO)]로 진행을 승인합니다!"`
-        );
+        if (planAndArmHumanAutoRemoval('[🟢 AI 고(GO) 승인 · 🤖 자동 알떼기]') === 'skipped') {
+          setStatusMessage(
+            `[🟢 AI: 고(GO) 승인] AI: "선공자(${attacker?.name || '선공자'})가 최적 점수(${currentBidScore}점)를 제시했습니다! 스톱 불가, [고(GO)]로 진행을 승인합니다!"`
+          );
+        }
       }
     }, 1500);
 
@@ -1039,43 +1107,69 @@ export default function App() {
     stopChallengerId,
   ]);
 
-  // 🤖 AI Automation 4: AI sequentially removes stones during its attack turn
+  // 🤖 AI Automation 4: AI 공격자 + 사람 공격자(자동 알떼기) 모두 목표 경로의 돌을 750ms 간격으로 자동으로 떼어낸다.
+  //  - AI 공격자: [고(GO)] 확인 후 REMOVING 진입 시 자동 알떼기
+  //  - 사람 공격자: 결정 시간 만료 자동 [고(GO)] / AI 후공 승인 시 humanAutoRemoval이 켜지면 자동 알떼기 (수동 클릭 시 즉시 해제)
+  //  - 온라인 1:1: 방장(호스트)만 루프를 돌린다 (게스트·관전자는 스냅샷만 미러링)
   useEffect(() => {
     if ((phase !== 'REMOVING' && phase !== 'REMOVAL_START_WAIT') || isPaused || currentBidScore === null) return;
     const attacker = players.find((p) => p.id === currentAttackerId);
-    if (!attacker?.isComputer || attacker.skipNextRound) return;
+    if (!attacker) return;
+    const isAiAttacker = !!attacker.isComputer && !attacker.skipNextRound;
+    const isHumanAutoAttacker = !attacker.isComputer && humanAutoRemoval;
+    if (!isAiAttacker && !isHumanAutoAttacker) return;
+    if (onlineActive && !onlineIsHost) return;
+
+    const plannedPath = isAiAttacker ? aiPlannedPath : humanAutoPath;
 
     const stoneTimer = setTimeout(() => {
+      // 사람 자동 알떼기: 수동 클릭 등으로 이미 해제되었다면 아무 것도 하지 않는다.
+      if (!isAiAttacker && !humanAutoRemovalRef.current) return;
+
       let nextStone: BoardCoord | null = null;
       if (currentPath.length === 0) {
         if (
-          aiPlannedPath.length > 0 &&
-          grid[aiPlannedPath[0].r]?.[aiPlannedPath[0].c] === targetColor &&
-          isStartingPoint(grid, aiPlannedPath[0].r, aiPlannedPath[0].c)
+          plannedPath.length > 0 &&
+          grid[plannedPath[0].r]?.[plannedPath[0].c] === targetColor &&
+          isStartingPoint(grid, plannedPath[0].r, plannedPath[0].c)
         ) {
-          nextStone = aiPlannedPath[0];
-        } else {
+          nextStone = plannedPath[0];
+        } else if (isAiAttacker) {
           const starts = getValidNextStones(grid, [], targetColor);
           if (starts.length > 0) nextStone = starts[0];
         }
       } else {
         const idx = currentPath.length;
         if (
-          aiPlannedPath.length > idx &&
-          isValidStep(grid, currentPath, targetColor, aiPlannedPath[idx].r, aiPlannedPath[idx].c)
+          plannedPath.length > idx &&
+          isValidStep(grid, currentPath, targetColor, plannedPath[idx].r, plannedPath[idx].c)
         ) {
-          nextStone = aiPlannedPath[idx];
-        } else {
+          nextStone = plannedPath[idx];
+        } else if (isAiAttacker) {
           const valids = getValidNextStones(grid, currentPath, targetColor);
           if (valids.length > 0) nextStone = valids[0];
         }
       }
 
       if (nextStone) {
+        if (isAiAttacker) {
+          setStatusMessage(
+            `[🤖 AI 알떼기 착수] (${nextStone.r + 1},${nextStone.c + 1}) 돌을 떼어냈습니다. (목표: ${currentBidScore}점)`
+          );
+        } else {
+          const totalNeeded = Math.max(1, Math.round(currentBidScore / STONE_SCORES[targetColor]));
+          setStatusMessage(
+            `[🤖 자동 알떼기] (${nextStone.r + 1},${nextStone.c + 1}) 돌을 떼어냈습니다. (${currentPath.length + 1}/${totalNeeded}개 · 목표: ${currentBidScore}점)`
+          );
+        }
+        handleStoneClick(nextStone.r, nextStone.c, true);
+      } else if (isHumanAutoAttacker) {
+        // 경로가 더 이상 이어지지 않으면 자동 알떼기를 멈추고 수동 조작으로 넘긴다.
+        humanAutoRemovalRef.current = false;
+        setHumanAutoRemoval(false);
         setStatusMessage(
-          `[🤖 AI 알떼기 착수] (${nextStone.r + 1},${nextStone.c + 1}) 돌을 떼어냈습니다. (목표: ${currentBidScore}점)`
+          `[🤖 자동 알떼기 중단] 이어 뗄 수 있는 다음 돌이 없습니다. 바둑판에서 직접 돌을 선택해 주세요. (목표: ${currentBidScore}점)`
         );
-        handleStoneClick(nextStone.r, nextStone.c);
       }
     }, 750);
 
@@ -1089,8 +1183,33 @@ export default function App() {
     targetColor,
     currentBidScore,
     aiPlannedPath,
+    humanAutoRemoval,
+    humanAutoPath,
     players,
+    onlineActive,
+    onlineIsHost,
   ]);
+
+  // 🧹 알떼기 단계가 끝나면(라운드 성공·실패·초기화·다음 판) 사람 자동 알떼기 상태를 해제한다.
+  useEffect(() => {
+    if (phase !== 'REMOVING' && phase !== 'REMOVAL_START_WAIT') {
+      if (humanAutoRemovalRef.current || humanAutoRemoval) {
+        humanAutoRemovalRef.current = false;
+        setHumanAutoRemoval(false);
+        setHumanAutoPath([]);
+      }
+    }
+  }, [phase, humanAutoRemoval]);
+
+  // 🧹 AI 고(GO) 대기 상태는 BIDDING 결정 창이 닫히면(고·스톱·정정·점수 제출·라운드 전환) 자동으로 해제한다.
+  useEffect(() => {
+    if (phase !== 'BIDDING' || higherBidWindowRemaining === null) {
+      if (aiGoWaitPendingRef.current || aiGoWaitPending) {
+        aiGoWaitPendingRef.current = false;
+        setAiGoWaitPending(false);
+      }
+    }
+  }, [phase, higherBidWindowRemaining, aiGoWaitPending]);
 
   // Return to Setup mode to adjust Hwajeom positions & traps
   const handleReturnToSetup = () => {
@@ -1197,15 +1316,32 @@ export default function App() {
             return null;
           }
           if (prev <= 1) {
+            const attacker = playersRef.current.find((p) => p.id === currentAttackerIdRef.current);
+            const defender = playersRef.current.find((p) => p.id !== currentAttackerIdRef.current);
+            // ✋ 사용자 요청: AI 공격자 차례에는 시간 만료로 자동 진행하지 않고,
+            //    사람이 '고'라고 말하거나 [고(GO)] 버튼을 누를 때까지 대기한다 (카운트다운 정지).
+            if (attacker?.isComputer) {
+              if (!aiGoWaitPendingRef.current) {
+                aiGoWaitPendingRef.current = true;
+                setAiGoWaitPending(true);
+                sound.playClearChime();
+                setStatusMessage(
+                  `[✋ AI 알떼기 대기] '고'라고 말씀하시거나 [고(GO)] 버튼을 누르면 AI(${attacker.name})가 [${currentBidScoreRef.current}점] 알떼기를 시작합니다.`
+                );
+              }
+              return 1;
+            }
             sound.playClearChime();
             setPhase('REMOVING');
             setPerStoneTimeRemaining(settingsRef.current.bidTimeLimit);
             setBidTimeRemaining(settingsRef.current.bidTimeLimit);
-            const attacker = playersRef.current.find((p) => p.id === currentAttackerIdRef.current);
-            const defender = playersRef.current.find((p) => p.id !== currentAttackerIdRef.current);
-            setStatusMessage(
-              `[⏱️ 시간 만료 자동 진행] 후공자(${defender?.name || '후공자'})가 ${settingsRef.current.goStopDecisionLimit || 10}초 내에 결정하지 않아 자동으로 [고(GO)]가 선택되었습니다! ${attacker?.name || '선공자'} 알떼기 공격 시작! (제시 점수: ${currentBidScoreRef.current}점)`
-            );
+            // 🤖 사람 공격자: 시간 만료 자동 [고(GO)] → 목표 점수 경로로 자동 알떼기 시작
+            const armResult = planAndArmHumanAutoRemoval('[🤖 시간 만료 자동 알떼기]');
+            if (armResult === 'skipped') {
+              setStatusMessage(
+                `[⏱️ 시간 만료 자동 진행] 후공자(${defender?.name || '후공자'})가 ${settingsRef.current.goStopDecisionLimit || 10}초 내에 결정하지 않아 자동으로 [고(GO)]가 선택되었습니다! ${attacker?.name || '선공자'} 알떼기 공격 시작! (제시 점수: ${currentBidScoreRef.current}점)`
+              );
+            }
             return null;
           }
           sound.playTimerTick();
@@ -1280,6 +1416,8 @@ export default function App() {
     sound.playClearChime();
     setBoardVoiceOverlay(null); // 알떼기 진행 즉시 화면에서 오버레이 완전 제거
     setHigherBidWindowRemaining(null);
+    aiGoWaitPendingRef.current = false;
+    setAiGoWaitPending(false);
     setPhase('REMOVING');
     setPerStoneTimeRemaining(settingsRef.current.bidTimeLimit);
     setBidTimeRemaining(settingsRef.current.bidTimeLimit);
@@ -1290,11 +1428,14 @@ export default function App() {
     const isStopChallenge = stopChallengerIdRef.current !== null;
 
     if (isAutoTimeout) {
-      setStatusMessage(
-        isStopChallenge
-          ? `[⏱️ 시간 만료 자동 진행] 선공자(${defender?.name || '선공자'})의 결정 시간(${settingsRef.current.goStopDecisionLimit || 10}초)이 지나 자동으로 [고(GO)]가 선택되었습니다! 후공자(${attacker?.name || '후공자'})가 [${currentBidScoreRef.current}점] 알떼기를 시작합니다!`
-          : `[⏱️ 시간 만료 자동 진행] 후공자(${defender?.name || '후공자'})가 ${settingsRef.current.goStopDecisionLimit || 10}초 내에 결정하지 않아 자동으로 [고(GO)]가 선택되었습니다! ${attacker?.name || '선공자'} 알떼기 공격 시작! (제시 점수: ${currentBidScoreRef.current}점)`
-      );
+      // 🤖 사람 공격자: 시간 만료 자동 [고(GO)] → 목표 점수 경로로 자동 알떼기 시작
+      if (planAndArmHumanAutoRemoval('[🤖 시간 만료 자동 알떼기]') === 'skipped') {
+        setStatusMessage(
+          isStopChallenge
+            ? `[⏱️ 시간 만료 자동 진행] 선공자(${defender?.name || '선공자'})의 결정 시간(${settingsRef.current.goStopDecisionLimit || 10}초)이 지나 자동으로 [고(GO)]가 선택되었습니다! 후공자(${attacker?.name || '후공자'})가 [${currentBidScoreRef.current}점] 알떼기를 시작합니다!`
+            : `[⏱️ 시간 만료 자동 진행] 후공자(${defender?.name || '후공자'})가 ${settingsRef.current.goStopDecisionLimit || 10}초 내에 결정하지 않아 자동으로 [고(GO)]가 선택되었습니다! ${attacker?.name || '선공자'} 알떼기 공격 시작! (제시 점수: ${currentBidScoreRef.current}점)`
+        );
+      }
     } else {
       setStatusMessage(
         isStopChallenge
@@ -1338,15 +1479,16 @@ export default function App() {
         })
       );
 
+      const resetGrid = roundStartGrid.map((row) => [...row]);
+      const originalAttackerIsAi = !!originalAttacker?.isComputer;
       setCurrentAttackerId(originalAttackerId);
       setBiddingPlayerId(originalAttackerId);
       setCurrentBidScore(originalScore);
-      setPhase('REMOVING');
       setPerStoneTimeRemaining(settingsRef.current.bidTimeLimit);
       setBidTimeRemaining(settingsRef.current.bidTimeLimit);
       setStopChallengerId(null);
       setChallengedBidScore(null);
-      setGrid(roundStartGrid.map((row) => [...row]));
+      setGrid(resetGrid);
       setCurrentPath([]);
 
       setRuleViolationAlert({
@@ -1355,9 +1497,24 @@ export default function App() {
         highlightText: "'한 번 쉬기' 벌칙",
       });
 
-      setStatusMessage(
-        `[스톱 실패] ${challenger?.name} 시간 초과로 '한 번 쉬기' 벌칙 적용! 공격권이 ${originalAttacker?.name}에게 반환되었습니다.`
-      );
+      if (originalAttackerIsAi) {
+        // ✋ AI 공격자 복귀: 사람이 '고'라고 말하거나 [고(GO)] 버튼을 누를 때까지 대기 (자동으로 알떼기 시작하지 않음)
+        setHigherBidWindowRemaining(1);
+        aiGoWaitPendingRef.current = true;
+        setAiGoWaitPending(true);
+        setPhase('BIDDING');
+        setStatusMessage(
+          `[스톱 실패 · ✋ AI 알떼기 대기] ${challenger?.name} 시간 초과로 '한 번 쉬기' 벌칙 적용! 공격권이 AI(${originalAttacker?.name})에게 반환되었습니다. '고'라고 말씀하시거나 [고(GO)] 버튼을 누르면 AI가 [${originalScore}점] 알떼기를 시작합니다.`
+        );
+      } else {
+        setPhase('REMOVING');
+        // 🤖 사람 공격자: 시간 초과로 공격권이 복귀되었으므로 목표 점수 경로로 자동 알떼기 시작
+        if (planAndArmHumanAutoRemoval('[🤖 시간 만료 자동 알떼기]', resetGrid) === 'skipped') {
+          setStatusMessage(
+            `[스톱 실패] ${challenger?.name} 시간 초과로 '한 번 쉬기' 벌칙 적용! 공격권이 ${originalAttacker?.name}에게 반환되었습니다.`
+          );
+        }
+      }
       return;
     }
 
@@ -2036,7 +2193,7 @@ export default function App() {
     }
   };
 
-  const handleStoneClick = (r: number, c: number) => {
+  const handleStoneClick = (r: number, c: number, isAuto = false) => {
     // 🌐 온라인: 게스트는 SELECT_STONE 의도만 전송(내 알떼기 차례에만), 호스트는 자기 차례에만
     if (onlineActive && !applyingRemoteRef.current) {
       if (!onlineIsHost) {
@@ -2065,6 +2222,18 @@ export default function App() {
 
     const canStart = phase === 'REMOVAL_START_WAIT' || phase === 'REMOVING' || phase === 'BIDDING';
     if (!canStart) return;
+
+    // 🖐️ 사람이 직접 돌을 클릭하면(자동 찌르기가 아니라면) 자동 알떼기를 즉시 해제하고 수동 진행으로 전환
+    //    → 수동 클릭과 자동 타이머가 동시에 찌르는 충돌을 막는다.
+    if (!isAuto && humanAutoRemovalRef.current) {
+      humanAutoRemovalRef.current = false;
+      setHumanAutoRemoval(false);
+      setHumanAutoPath([]);
+    }
+    // 자동 찌르기 클릭은 수동 클릭과 완전히 분리: 이미 해제된 뒤라면 무시
+    if (isAuto && !humanAutoRemovalRef.current && !players.find((p) => p.id === currentAttackerId)?.isComputer) {
+      return;
+    }
 
     // 🚨 알떼기 조작 즉시 음성 오버레이 완전 제거 (사용자 요청: 알떼기 시 화면을 가리지 않음)
     setBoardVoiceOverlay(null);
@@ -2896,6 +3065,11 @@ export default function App() {
     }));
     setIsAiThinking(false);
     setAiPlannedPath([]);
+    humanAutoRemovalRef.current = false;
+    setHumanAutoRemoval(false);
+    setHumanAutoPath([]);
+    aiGoWaitPendingRef.current = false;
+    setAiGoWaitPending(false);
     setIsPaused(false);
   };
 
@@ -3180,8 +3354,14 @@ export default function App() {
       if (higherBidWindowRemaining !== null) {
         const defender = players.find((p) => p.id !== currentAttackerId);
         activeTimerPlayerId = defender?.id ?? null;
-        activeTimerValue = higherBidWindowRemaining;
-        activeTimerLabel = '고/스톱 결정시간';
+        if (aiGoWaitPending) {
+          // ✋ AI 공격자: 카운트다운 정지, 사람 [고(GO)] 확인 대기
+          activeTimerValue = null;
+          activeTimerLabel = '고(GO) 확인 대기';
+        } else {
+          activeTimerValue = higherBidWindowRemaining;
+          activeTimerLabel = '고/스톱 결정시간';
+        }
       } else {
         activeTimerPlayerId = biddingPlayerId;
         activeTimerValue = bidTimeRemaining;
@@ -3393,6 +3573,7 @@ export default function App() {
         timerLabel={ownsTimer ? activeTimerLabel : '대기'}
         timerUrgent={ownsTimer && activeTimerUrgent}
         higherBidWindowRemaining={higherBidWindowRemaining}
+        aiGoWaitPending={aiGoWaitPending}
         currentBidScore={currentBidScore}
         inputScore={inputScores[p.id] || ''}
         onNumberClick={(num) => handlePadNumber(p.id, num)}
